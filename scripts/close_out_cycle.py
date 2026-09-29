@@ -46,6 +46,22 @@ def col_cards(bucket, list_id):
         out.extend(rows); page += 1
     return out
 
+def ensure_on_hold(bucket, table_id, col_id):
+    """Enable a column's On-hold section and wait until it really exists.
+
+    `cards column on-hold` returns before the section is queryable, so firing
+    re-parks immediately loses the first card or two to
+    "Column ... does not have an on-hold section". Poll the card table instead.
+    """
+    bc(["cards", "column", "on-hold", str(col_id), "--in", bucket])  # idempotent
+    for _ in range(30):
+        tbl = bc(["api", "get", f"/buckets/{bucket}/card_tables/{table_id}.json"]).get("data") or {}
+        for l in tbl.get("lists", []):
+            if l.get("id") == int(col_id) and (l.get("on_hold") or {}).get("id"):
+                return (l["on_hold"] or {}).get("id")
+        bc(["me"])  # cheap call = brief delay
+    return None
+
 def discover(bucket):
     dock = (bc(["api", "get", f"/buckets/{bucket}.json"]).get("data") or {}).get("dock", [])
     table_id = next((x["id"] for x in dock if x.get("name") == "kanban_board"), None)
@@ -68,6 +84,30 @@ def match_in_order(source_titles, new_cards):
             if c in leftover: leftover.remove(c)
     return ordered + leftover  # append anything unmatched so nothing is lost
 
+def check_assignee_access(new_bucket, plan):
+    """Assignees who'd be silently dropped by the move (no dest project access).
+
+    Basecamp unassigns a person when a card lands in a project they can't see, with
+    no error and NO assignment_changed event -- so this must be caught BEFORE moving.
+    Checks the exact condition rather than comparing project head-counts, which is
+    unreliable when a project is set to All Access.
+    """
+    # A project with all_access=true lets ANY account member be assigned (they are
+    # auto-added to the project team on assignment), so nobody is at risk. Do not use
+    # `people list --project` as the gate: it reports only explicitly-added people and
+    # therefore under-reports who can be assigned.
+    if (bc(["api", "get", f"/projects/{new_bucket}.json"]).get("data") or {}).get("all_access"):
+        return {}
+    members = {p["id"] for p in bc(["people", "list", "--project", new_bucket]).get("data") or []}
+    names, at_risk = {}, {}
+    for g in plan:
+        for c in g["main"] + g["onhold"]:
+            for a in c.get("assignees") or []:
+                names[a["id"]] = a.get("name", a["id"])
+                if a["id"] not in members:
+                    at_risk.setdefault(a["id"], []).append(c["title"])
+    return {names[pid]: titles for pid, titles in at_risk.items()}
+
 def main():
     if len(sys.argv) < 3:
         print(__doc__); sys.exit(1)
@@ -75,7 +115,7 @@ def main():
     GO = "--go" in sys.argv[3:]
 
     src_table, src_cols = discover(SRC)
-    _, new_cols = discover(NEW)
+    new_table, new_cols = discover(NEW)
 
     # Build the carry-over plan.
     plan = []  # {name, dest_id, dest_onhold_needed, main:[cards], onhold:[cards], missing_dest}
@@ -108,12 +148,31 @@ def main():
         print(f"\n  ⚠ These columns have cards but no same-named column in the new cycle: {missing}")
         print("    Create the column in the new cycle (or decide a target) before running with --go.")
 
+    # Assignees who cannot see the destination project would be SILENTLY unassigned.
+    at_risk = check_assignee_access(NEW, plan)
+    if at_risk:
+        n = sum(len(v) for v in at_risk.values())
+        print(f"\n  \u26a0 {len(at_risk)} assignee(s) cannot access the destination project.")
+        print(f"    Moving now would SILENTLY unassign them from {n} card(s) (no error, no event):")
+        for name, titles in sorted(at_risk.items()):
+            print(f"      {name}  ({len(titles)} card(s))")
+        print(f"    Fix: set project {NEW} to \"All Access\" in the Basecamp UI (readable as")
+        print(f"         project.all_access, but not writable via the API),")
+        print(f"         or: basecamp people add <id> --project {NEW}")
+
     if not GO:
         print("\nDry run. Re-run with --go to execute.")
         return
     if missing:
         print("\nRefusing to run with unresolved column mismatches. Fix and retry.")
         sys.exit(2)
+    if at_risk:
+        if "--force-unassign" in sys.argv[3:]:
+            print("\n--force-unassign given: proceeding, those assignees WILL be dropped.")
+        else:
+            print("\nRefusing to run: assignees would be silently dropped. Grant access first.")
+            print("  (Override with --force-unassign if losing those assignees is intended.)")
+            sys.exit(4)
 
     statefile = f"/tmp/close_out_{SRC}_{NEW}.json"
     results = {}  # name -> {"main":[{title,url}], "onhold":[{title,url}]}
@@ -149,12 +208,19 @@ def main():
         main_new = [c for c in new_cards if c not in onhold_new]
 
         if onhold_new:
-            bc(["cards", "column", "on-hold", str(dest_id), "--in", NEW])  # ensure section exists (idempotent)
+            if not ensure_on_hold(NEW, new_table, dest_id):
+                print(f"  !! could not create On-hold section on dest column {dest_id}")
+            parked = 0
             for c in onhold_new:
-                r = bc(["cards", "move", str(c["id"]), "--on-hold", "--in", NEW])
-                if not r.get("ok"):
+                for _ in range(3):  # section creation can still lag a beat
+                    r = bc(["cards", "move", str(c["id"]), "--on-hold", "--in", NEW])
+                    if r.get("ok"):
+                        parked += 1
+                        break
+                    bc(["me"])  # brief delay before retry
+                else:
                     print(f"  !! on-hold failed {c['id']}: {r.get('error')}")
-            print(f"  re-parked on-hold: {len(onhold_new)}")
+            print(f"  re-parked on-hold: {parked}/{len(onhold_new)}")
 
         results[name] = {
             "main": [{"title": c["title"], "url": c["app_url"]} for c in match_in_order(main_titles, main_new)],

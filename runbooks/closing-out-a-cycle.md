@@ -13,6 +13,7 @@ Each cycle is a separate Basecamp **project (bucket)** with one card table; colu
 3. **Order matters:** move the cards **and capture their new URLs first**, *then* build and create the "Moved Work" card (so its links resolve), *then* move "Moved Work" to Done **last**.
 4. Cross-project moves go through a **wormhole** (direct moves are not supported). The new cycle's board must be enabled (it always is for a live cycle).
 5. Pause and show the operator the grouped carry-over list **before** moving anything.
+6. **Set the destination project to "All Access" BEFORE moving any cards.** A card moved into a project the assignee cannot access is **silently unassigned** — no error, no `assignment_changed` event. See Step 0.
 
 ## Automated path (recommended)
 
@@ -33,6 +34,28 @@ Show the dry-run plan to the operator for confirmation before running with `--go
 ---
 
 ## Step 0 — Resolve context
+
+> 🚨 **Prerequisite: the destination project must be "All Access" (or already include every assignee).**
+> Basecamp drops an assignee when a card lands in a project that person cannot access. It happens
+> **silently** — the move reports success and **no `assignment_changed` event is written**, so nothing
+> in the card's history marks the loss. Fix this *before* Step 2.
+>
+> **Check it with `project.all_access`** — readable via the API, but **not writable** (`projects update`
+> exposes only `--name` / `--description`), so flipping it on is a UI step: project → *Change who can
+> see this* → All Access.
+> ```bash
+> # THE check. true => any account member can be assigned; nobody will be dropped.
+> basecamp api get "/projects/{NEW}.json" --jq '{name: .data.name, all_access: .data.all_access}'
+> # If all_access is false, mirror the source project's membership instead:
+> basecamp people add <id> [<id>...] --project {NEW}
+> ```
+> ⚠️ **Do NOT gauge this with `basecamp people list --project`.** It returns only people added
+> **explicitly**, so an All Access project can list 1 person while all 263 account members can in fact
+> be assigned — a false alarm that looks exactly like the real failure. Under All Access, assigning
+> someone **auto-adds them to the project team**, which is why the list grows as you assign.
+> **If you already moved cards without doing this**, it is recoverable — see
+> [`scripts/restore_assignees.py`](../scripts/restore_assignees.py) and the 2026-09-29 field note.
+
 
 ```bash
 basecamp url parse "<old cycle url>" --json      # -> project_id = {SRC}
@@ -195,3 +218,29 @@ basecamp api delete "/buckets/{SRC}/card_tables/wormholes/{WH}.json"
 - **Column set can differ between cycles.** 26-4🧊 had an `Awaiting Build` column that 26-5 lacks (it was empty, so no impact). If a *populated* column has no same-named destination, the script stops and asks you to resolve it — create the column in the new cycle first, or decide an alternate target.
 - **Rendering choice:** on-hold cards were listed under their own top-level **On Hold** group placed right after In Progress (not nested inside it). Change `close_out_cycle.py`'s body-building section if a different layout is preferred.
 - **Pagination:** raw `api get` paginates via `?page=N` in the URL — the `--page` *flag* is a list-command flag and silently no-ops on the passthrough.
+
+**2026-09-29 — 26-5 (`45737270`) → 26-5🧊 (`45737273`), 44 cards.** Clean run; one new failure mode found and fixed:
+
+- **Enabling an On-hold section is not immediately effective.** `cards column on-hold {NEW_COL}` returned success, but the first two `cards move --on-hold` calls fired right after it failed with `Column 'In Progress' does not have an on-hold section` — the section wasn't queryable yet. The two cards landed in the column's main section and had to be re-parked by hand. `close_out_cycle.py` now has `ensure_on_hold()`, which enables the section and then **polls the card table until `list.on_hold.id` appears** before re-parking, and retries each re-park up to 3×. The script's `re-parked on-hold` line now prints `parked/expected` so a shortfall is visible.
+- **Watch the on-hold count when verifying**, not just the column total: the failure above left In Progress showing 9 main + 4 on-hold instead of 7 + 6 — the column total was right, so a total-only check would have missed it.
+- **Comment preservation confirmed** across the wormhole: 260 comments over 28 cards arrived intact. Note the field is `comments_count` (plural) on `cards list`; `cards show` has no `comment_count`, so reading that name silently returns 0 and looks like data loss.
+- `Awaiting Build` existed in 26-5 but not 26-5🧊; empty again, so no impact — it has now been absent from the destination two cycles running.
+
+**2026-09-29 (same run) — assignees silently lost, and recovered.** The destination project was **not** set to All Access, so 34 of the 44 moved cards arrived **unassigned**: Basecamp drops an assignee who cannot see the destination project. This is the nastiest failure in this runbook because it is completely silent — the move returns success, and **no `assignment_changed` event is written for the removal**, so the card's own history does not record it.
+
+- **Prevention** is now golden rule #6 + a Step 0 prerequisite, and `close_out_cycle.py` refuses to run when any carry-over card's assignee lacks destination access (checked per-assignee, not by comparing project head-counts, which is unreliable under All Access). Override with `--force-unassign` only if the loss is intended.
+- **Recovery** — [`scripts/restore_assignees.py`](../scripts/restore_assignees.py). The *removal* leaves no event, but the whole prior `assignment_changed` history **does survive the wormhole**, so the pre-move assignee set can be rebuilt by replaying every `assignment_changed` event oldest → newest (`added_person_ids` / `removed_person_ids`). Run it read-only first; `--go` applies.
+  ```bash
+  python3 scripts/restore_assignees.py {NEW}        # report
+  python3 scripts/restore_assignees.py {NEW} --go   # apply
+  ```
+- **The replay is verifiable, so verify it.** Cards whose assignee happened to have access kept it; the replay reproduced those exactly (5/5), and predicted no assignee that contradicted a surviving one (0 contradictions). Check both before trusting a restore.
+- **`/recordings/{id}/events.json` paginates** — one page returned 15 of 33 events. Reading only page 1 truncates history and silently corrupts the replay. Fetch every page (`?page=N`).
+- Assignment restore must cover **on-hold cards too** — they are not in `cards list`, same trap as the move itself.
+
+**2026-09-29 (same run) — `people list --project` is the wrong access check.** While recovering the assignees above, the first version of both scripts gated on project membership and declared 7 people blocked. That was a **false alarm**: the project was already All Access, and assigning a non-member succeeded immediately and stuck.
+
+- **`project.all_access` is the real signal**, and it *is* exposed on `GET /projects/{id}.json` (read-only — still not writable, so turning it on remains a UI step). `all_access: true` ⇒ any account member can be assigned; no one can be dropped.
+- **`basecamp people list --project` only returns explicitly-added people.** On an All Access project it listed **1** person while all **263** account members were assignable. Gating on it blocks valid work and mimics the real failure.
+- **Assigning under All Access auto-adds the person to the project team** — `people.team.count` on the project went 1 → 2 the moment the first assignment landed. So the membership list is an *output* of assigning, not a precondition for it.
+- Both scripts now short-circuit on `all_access` and fall back to a membership check only when it is false. `restore_assignees.py` additionally **reads each card back** after assigning, since a silent drop returns `ok: true`.
