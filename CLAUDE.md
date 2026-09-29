@@ -19,6 +19,7 @@ Tell Claude which runbook to run (e.g. *"close out a cycle"*). Claude opens the 
 - **Each cycle is its own project (bucket)** with **exactly one card table** whose columns share the same names across cycles (Triage, Not now, Next, In Progress, Dev Complete, Awaiting Build, QA, Awaiting Release Notes, Done). Map columns **by name** between cycles.
 - **Raw API passthrough**: for endpoints the CLI doesn't wrap, use `basecamp api {get,post,put,delete} <path> [--data '<json>']`. Paths look like `/buckets/{bucket}/...` — the account is added automatically.
 - **Confirm before bulk/irreversible actions.** Never move cards out of a **Done** column.
+- **Work directly on `master`.** Don't create feature branches or PRs for changes in this repo — commit straight to `master` (and push when asked).
 
 ## Key facts learned about the Basecamp API (relevant to these runbooks)
 
